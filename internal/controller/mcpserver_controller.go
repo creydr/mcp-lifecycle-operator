@@ -46,9 +46,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	acv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1/applyconfiguration/api/v1"
 	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
-	acv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1/applyconfiguration/api/v1beta1"
 )
 
 const (
@@ -57,6 +57,10 @@ const (
 	// DefaultMCPPath is the default HTTP path for MCP endpoints, matching the
 	// kubebuilder default on ServerConfig.Path.
 	DefaultMCPPath = "/mcp"
+
+	// DefaultClusterDomain is the Kubernetes cluster DNS domain used when no
+	// explicit --cluster-domain value is configured.
+	DefaultClusterDomain = "cluster.local"
 
 	// mcpClientName is the client name sent during MCP handshake.
 	mcpClientName = "mcp-lifecycle-operator"
@@ -87,7 +91,7 @@ const (
 const (
 	ReasonAvailable                = "Available"
 	ReasonConfigurationInvalid     = "ConfigurationInvalid"
-	ReasonDeploymentUnavailable    = "DeploymentUnavailable"
+	ReasonWorkloadUnavailable      = "WorkloadUnavailable"
 	ReasonServiceUnavailable       = "ServiceUnavailable"
 	ReasonNetworkPolicyUnavailable = "NetworkPolicyUnavailable"
 	ReasonScaledToZero             = "ScaledToZero"
@@ -176,6 +180,10 @@ const (
 	configMapIndexKey = "spec.configMapRefs"
 	// secretIndexKey is the index key for finding MCPServers by Secret reference.
 	secretIndexKey = "spec.secretRefs"
+	// workloadRefIndexKey is the index key for finding MCPServers by workloadRef name.
+	workloadRefIndexKey = "spec.workloadRef"
+	// serviceRefIndexKey is the index key for finding MCPServers by serviceRef name.
+	serviceRefIndexKey = "spec.serviceRef"
 )
 
 // Custom metadata annotations
@@ -191,8 +199,11 @@ type MCPServerReconciler struct {
 	client.Client
 	Scheme    *runtime.Scheme
 	Recorder  events.EventRecorder
-	MCPDialer func(ctx context.Context, url string, transport *http.Transport) (*mcpv1beta1.MCPServerInfo, error) // nil = use real MCP handshake
+	MCPDialer func(ctx context.Context, url string, transport *http.Transport) (*mcpv1.MCPServerInfo, error) // nil = use real MCP handshake
 	APIReader client.Reader
+	// ClusterDomain is the DNS domain used for in-cluster Service names. When
+	// empty, DefaultClusterDomain is used for backwards compatibility.
+	ClusterDomain string
 	// TLSEnvVars holds TLS-related environment variables to propagate to every
 	// MCP server container. Populated at startup when PROPAGATE_TLS_ENV_VARS is set.
 	TLSEnvVars []corev1.EnvVar
@@ -247,15 +258,18 @@ type MCPServerReconciler struct {
 }
 
 type handshakeRetryState struct {
-	generation int64
-	count      int32
+	generation  int64
+	endpointURL string
+	count       int32
 }
 
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpservers,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpservers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpservers/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -274,7 +288,7 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	logger := log.FromContext(ctx)
 
 	// Fetch the MCPServer instance
-	mcpServer := &mcpv1beta1.MCPServer{}
+	mcpServer := &mcpv1.MCPServer{}
 	if err := r.Get(ctx, req.NamespacedName, mcpServer); err != nil {
 		if apierrors.IsNotFound(err) {
 			logger.Info("MCPServer resource not found, ignoring since object must be deleted")
@@ -302,11 +316,11 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	r.cleanupGatewayBindingIfRemoved(ctx, mcpServer)
 
 	pendingAcceptedEvent := !acceptedConditionIsTrue(mcpServer.Status.Conditions)
-	pendingServerReadyEvent := !serverIsFullyReady(mcpServer.Status.Conditions)
 
 	// Validate configuration
 	validationStart := time.Now()
-	if err := r.validateConfig(ctx, mcpServer); err != nil {
+	workload, err := r.validateConfigAndResolveWorkload(ctx, mcpServer)
+	if err != nil {
 		reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseValidation}).Observe(time.Since(validationStart).Seconds())
 
 		if validationErr, ok := errors.AsType[*ValidationError](err); ok {
@@ -339,80 +353,26 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		r.emitConfigurationAccepted(mcpServer)
 	}
 
+	// BYO workload path: skip Deployment/NetworkPolicy creation, read status from
+	// the referenced workload.
+	if mcpServer.Spec.WorkloadRef != nil {
+		return r.reconcileBYO(ctx, mcpServer, acceptedCondition, workload)
+	}
+
 	// Configuration is valid, proceed with deployment reconciliation
 	deploymentStart := time.Now()
 	existingDeployment, err := r.reconcileDeployment(ctx, mcpServer)
 	reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseDeployment}).Observe(time.Since(deploymentStart).Seconds())
 	if err != nil {
-		// Optimistic-lock conflicts are transient and self-resolve on the next
-		// reconcile. Requeue without touching status so the Available condition
-		// is not briefly flipped to DeploymentUnavailable, and requeue with a nil
-		// error so a benign conflict does not trip the reconcile error metric or
-		// log at ERROR, which would cause status thrashing and false monitoring
-		// alerts (issue #87).
-		if apierrors.IsConflict(err) {
-			logger.Info("Deployment update conflict, requeuing without status change",
-				keyName, mcpServer.Name, keyNamespace, mcpServer.Namespace)
-			return ctrl.Result{RequeueAfter: requeueDelayConflict}, nil
-		}
-		deploymentFailuresTotal.With(prometheus.Labels{
-			keyName:      mcpServer.Name,
-			keyNamespace: mcpServer.Namespace,
-			keyReason:    MetricReasonReconcileError,
-		}).Inc()
-		availableCondition := newCondition(
-			ConditionTypeAvailable,
-			metav1.ConditionFalse,
-			ReasonDeploymentUnavailable,
-			fmt.Sprintf("Failed to reconcile Deployment: %v", err),
-			mcpServer.Generation,
-		)
-		preserveLastTransitionTime(&availableCondition, mcpServer.Status.Conditions)
-		verifiedCondition := newNotVerifiedCondition(mcpServer.Generation, mcpServer.Status.Conditions)
-
-		recordCondition(mcpServer.Name, mcpServer.Namespace,
-			availableCondition.Type, string(availableCondition.Status), availableCondition.Reason)
-
-		if !duplicateDeploymentUnavailable(mcpServer.Status.Conditions, availableCondition.Message) {
-			r.emitDeploymentReconcileFailed(mcpServer, availableCondition.Message)
-		}
-
-		conditions := r.appendPersistentConditions(mcpServer, []*v1ac.ConditionApplyConfiguration{
-			conditionToAC(acceptedCondition),
-			conditionToAC(availableCondition),
-			conditionToAC(verifiedCondition),
-		}, nil)
-
-		status := acv1beta1.MCPServerStatus().
-			WithObservedGeneration(mcpServer.Generation).
-			WithServiceName(mcpServer.Name).
-			WithReplicas(mcpServer.Status.Replicas).
-			WithReadyReplicas(mcpServer.Status.ReadyReplicas).
-			WithConditions(conditions...)
-
-		if mcpServer.Status.GatewayBinding != nil {
-			status.WithGatewayBinding(
-				acv1beta1.GatewayBindingStatus().
-					WithName(mcpServer.Status.GatewayBinding.Name).
-					WithProvider(mcpServer.Status.GatewayBinding.Provider),
-			)
-		}
-
-		if statusErr := r.applyStatus(ctx, mcpServer, status); statusErr != nil {
-			logger.Error(statusErr, "Failed to update MCPServer status")
-			return ctrl.Result{}, statusErr
-		}
-		if IsOwnershipConflict(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
+		return r.handleDeploymentReconcileError(ctx, mcpServer, acceptedCondition, err)
 	}
 
-	// Reconcile Service
-	serviceStart := time.Now()
-	if err := r.reconcileService(ctx, mcpServer); err != nil {
-		reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseService}).Observe(time.Since(serviceStart).Seconds())
-		return r.handleResourceFailure(ctx, mcpServer, existingDeployment, acceptedCondition, err, resourceFailureParams{
+	status := workloadStatusConfiguration(mcpServer, ptr.Deref(existingDeployment.Spec.Replicas, 1), existingDeployment.Status.ReadyReplicas)
+
+	// Reconcile Service - skip creation when using BYO serviceRef.
+	endpoint, svcErr := r.reconcileServiceOrBYO(ctx, mcpServer, managedWorkloadSelector(mcpServer.Name))
+	if svcErr != nil {
+		return r.handleResourceFailure(ctx, mcpServer, status, acceptedCondition, svcErr, resourceFailureParams{
 			counter:     serviceFailuresTotal,
 			reason:      ReasonServiceUnavailable,
 			resource:    "Service",
@@ -421,14 +381,12 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		})
 	}
 
-	reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseService}).Observe(time.Since(serviceStart).Seconds())
-
 	// Reconcile NetworkPolicy
 	networkPolicyStart := time.Now()
 	netpol, err := r.ensureNetworkPolicy(ctx, mcpServer)
 	if err != nil {
 		reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseNetworkPolicy}).Observe(time.Since(networkPolicyStart).Seconds())
-		return r.handleResourceFailure(ctx, mcpServer, existingDeployment, acceptedCondition, err, resourceFailureParams{
+		return r.handleResourceFailure(ctx, mcpServer, status, acceptedCondition, err, resourceFailureParams{
 			counter:     networkPolicyFailuresTotal,
 			reason:      ReasonNetworkPolicyUnavailable,
 			resource:    "NetworkPolicy",
@@ -447,21 +405,6 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	recordCondition(mcpServer.Name, mcpServer.Namespace,
 		networkPolicyCondition.Type, string(networkPolicyCondition.Status), networkPolicyCondition.Reason)
 
-	// Reconcile MCPGatewayBinding
-	gatewayBindingStart := time.Now()
-	if err := r.reconcileGatewayBinding(ctx, mcpServer); err != nil {
-		reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseGatewayBinding}).Observe(time.Since(gatewayBindingStart).Seconds())
-		return r.handleResourceFailure(ctx, mcpServer, existingDeployment, acceptedCondition, err, resourceFailureParams{
-			counter:              gatewayBindingFailuresTotal,
-			reason:               ReasonGatewayNotRegistered,
-			resource:             "MCPGatewayBinding",
-			isDuplicate:          duplicateGatewayBindingUnavailable,
-			emitEvent:            r.emitGatewayBindingReconcileFailed,
-			networkPolicyPosture: &networkPolicyCondition,
-		})
-	}
-	reconcileDuration.With(prometheus.Labels{keyPhase: ReconcilePhaseGatewayBinding}).Observe(time.Since(gatewayBindingStart).Seconds())
-
 	// Determine Available condition based on deployment status
 	availableCondition := r.reconcileAvailableCondition(
 		ctx,
@@ -475,110 +418,13 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	recordCondition(mcpServer.Name, mcpServer.Namespace,
 		availableCondition.Type, string(availableCondition.Status), availableCondition.Reason)
 
-	r.maybeEmitDeploymentUnavailableEvent(mcpServer, availableCondition)
+	r.maybeEmitWorkloadUnavailableEvent(mcpServer, availableCondition)
 
-	// Build status
-	path := mcpServer.Spec.Config.Path
-	if path == "" {
-		path = DefaultMCPPath
-	}
-
-	mcpURL := fmt.Sprintf("%s://%s.%s.svc.cluster.local:%d%s",
-		urlScheme(mcpServer), mcpServer.Name, mcpServer.Namespace, mcpServer.Spec.Config.Port, path)
-
-	// Compute current TLS CA bundle hash so the handshake is re-verified
-	// when the CA bundle Secret content changes (which does not bump generation).
-	var tlsCABundleHash string
-	if mcpServer.Spec.Transport != nil && mcpServer.Spec.Transport.TLS != nil {
-		tlsCABundleHash = computeTLSCABundleHash(ctx, r.APIReader, mcpServer.Namespace, mcpServer.Spec.Transport.TLS)
-	}
-
-	// If the workload is available, verify the MCP endpoint.
-	verifiedCondition, serverInfo := r.reconcileHandshake(ctx, mcpServer, mcpURL, availableCondition, tlsCABundleHash)
-
-	// Record Verified condition metric
-	recordCondition(mcpServer.Name, mcpServer.Namespace,
-		verifiedCondition.Type, string(verifiedCondition.Status), verifiedCondition.Reason)
-
-	handshakeRetryCount := r.reconcileHandshakeEventsAndRetryCount(mcpServer, &verifiedCondition)
-
-	// Resolve gateway status: condition + binding status + address override.
-	// Must run before the ready-event check so availableCondition reflects
-	// any GatewayNotRegistered override.
-	gwStatus := r.reconcileGatewayCondition(ctx, mcpServer)
-	var gwErr error
-	if gwStatus != nil {
-		availableCondition, mcpURL = r.applyGatewayStatus(mcpServer, gwStatus, availableCondition, mcpURL)
-		gwErr = gwStatus.err
-	}
-
-	// Normal Event once per transition to fully ready (Available + Verified).
-	if pendingServerReadyEvent &&
-		availableCondition.Status == metav1.ConditionTrue &&
-		verifiedCondition.Status == metav1.ConditionTrue {
-		r.emitServerReady(mcpServer)
-	}
-
-	status := acv1beta1.MCPServerStatus().
-		WithObservedGeneration(mcpServer.Generation).
-		WithDeploymentName(existingDeployment.Name).
-		WithServiceName(mcpServer.Name).
-		WithReplicas(ptr.Deref(existingDeployment.Spec.Replicas, 1)).
-		WithReadyReplicas(existingDeployment.Status.ReadyReplicas)
-
-	applyGatewayStatusToAC(status, gwStatus, acceptedCondition, availableCondition, verifiedCondition)
-
-	// Surface the NetworkPolicy posture (computed right after the NetworkPolicy was
-	// reconciled above) as an informational, administrator-visible condition,
-	// appended to the same apply so it does not prune the other conditions.
-	status.WithConditions(conditionToAC(networkPolicyCondition))
-
-	// Surface whether the validating admission webhook is enforcing the configured
-	// admission policies. Informational and administrator-visible; never gates
-	// readiness. Appended to the same apply so it survives server-side apply.
-	status.WithConditions(conditionToAC(
-		r.policyEnforcedCondition(mcpServer.Generation, mcpServer.Status.Conditions)))
-
-	status = withAddressWhenVerified(status, verifiedCondition, mcpURL)
-
-	capDiff := capabilityChangeMessage(mcpServer, serverInfo)
-
-	if serverInfo != nil {
-		status = status.WithServerInfo(serverInfoToAC(serverInfo))
-	}
-
-	if err := r.applyStatus(ctx, mcpServer, status); err != nil {
-		logger.Error(err, "Failed to apply MCPServer status")
-		return ctrl.Result{}, err
-	}
-
-	r.updateTLSCABundleHash(mcpServer, tlsCABundleHash, verifiedCondition)
-
-	if capDiff != "" {
-		capabilityChangesTotal.WithLabelValues(mcpServer.Name, mcpServer.Namespace).Inc()
-		r.emitCapabilityChangeDetected(mcpServer, capDiff)
-		auditCapabilityChange(ctx, mcpServer, capDiff)
-	}
-
-	logger.Info("Successfully reconciled MCPServer",
-		"accepted", acceptedCondition.Status,
-		"available", availableCondition.Status,
-		"verified", verifiedCondition.Status)
-
-	// Deployment progress is driven by the Deployment and Pod watches rather than a
-	// timed requeue; pod-level failures surface via podDiagnosticsChangedPredicate.
-
-	// If MCP endpoint is not yet reachable, requeue with exponential backoff.
-	// retryCount is 1-based (already incremented); handshakeRequeue adjusts internally.
-	if result, done := handshakeRequeue(ctx, mcpServer, verifiedCondition, int(handshakeRetryCount)); done {
-		return result, nil
-	}
-
-	return ctrl.Result{}, gwErr
+	return r.reconcileEndpoint(ctx, mcpServer, acceptedCondition, availableCondition, status, endpoint, &networkPolicyCondition)
 }
 
-func serverInfoToAC(info *mcpv1beta1.MCPServerInfo) *acv1beta1.MCPServerInfoApplyConfiguration {
-	si := acv1beta1.MCPServerInfo()
+func serverInfoToAC(info *mcpv1.MCPServerInfo) *acv1.MCPServerInfoApplyConfiguration {
+	si := acv1.MCPServerInfo()
 	if info.Name != "" {
 		si = si.WithName(info.Name)
 	}
@@ -592,11 +438,10 @@ func serverInfoToAC(info *mcpv1beta1.MCPServerInfo) *acv1beta1.MCPServerInfoAppl
 		si = si.WithInstructions(info.Instructions)
 	}
 	if info.Capabilities != nil {
-		si = si.WithCapabilities(acv1beta1.MCPServerCapabilities().
+		si = si.WithCapabilities(acv1.MCPServerCapabilities().
 			WithTools(info.Capabilities.Tools).
 			WithResources(info.Capabilities.Resources).
 			WithPrompts(info.Capabilities.Prompts).
-			WithLogging(info.Capabilities.Logging). //nolint:staticcheck // TODO: remove after SEP-2577 deprecation window (mid-2027)
 			WithCompletions(info.Capabilities.Completions))
 	}
 	return si
@@ -605,7 +450,7 @@ func serverInfoToAC(info *mcpv1beta1.MCPServerInfo) *acv1beta1.MCPServerInfoAppl
 // shouldSkipReconciliation returns true when the MCPServer is being deleted or
 // its namespace is terminating / already gone. This lets Reconcile return early
 // and avoid noisy errors from resource creation in a dying namespace (see #300).
-func (r *MCPServerReconciler) shouldSkipReconciliation(ctx context.Context, mcpServer *mcpv1beta1.MCPServer, namespace string) (bool, error) {
+func (r *MCPServerReconciler) shouldSkipReconciliation(ctx context.Context, mcpServer *mcpv1.MCPServer, namespace string) (bool, error) {
 	logger := log.FromContext(ctx)
 
 	if mcpServer.DeletionTimestamp != nil {
@@ -628,9 +473,81 @@ func (r *MCPServerReconciler) shouldSkipReconciliation(ctx context.Context, mcpS
 	return false, nil
 }
 
+// handleDeploymentReconcileError builds and applies the failure status when the
+// Deployment reconcile step returns an error, and maps the error to the correct
+// requeue behaviour. Extracted from Reconcile to keep its cyclomatic complexity
+// in check.
+func (r *MCPServerReconciler) handleDeploymentReconcileError(
+	ctx context.Context,
+	mcpServer *mcpv1.MCPServer,
+	acceptedCondition metav1.Condition,
+	err error,
+) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	// Optimistic-lock conflicts are transient and self-resolve on the next
+	// reconcile. Requeue without touching status so the Available condition
+	// is not briefly flipped to WorkloadUnavailable, and requeue with a nil
+	// error so a benign conflict does not trip the reconcile error metric or
+	// log at ERROR, which would cause status thrashing and false monitoring
+	// alerts (issue #87).
+	if apierrors.IsConflict(err) {
+		logger.Info("Deployment update conflict, requeuing without status change",
+			keyName, mcpServer.Name, keyNamespace, mcpServer.Namespace)
+		return ctrl.Result{RequeueAfter: requeueDelayConflict}, nil
+	}
+	deploymentFailuresTotal.With(prometheus.Labels{
+		keyName:      mcpServer.Name,
+		keyNamespace: mcpServer.Namespace,
+		keyReason:    MetricReasonReconcileError,
+	}).Inc()
+	availableCondition := newCondition(
+		ConditionTypeAvailable,
+		metav1.ConditionFalse,
+		ReasonWorkloadUnavailable,
+		fmt.Sprintf("Failed to reconcile Deployment: %v", err),
+		mcpServer.Generation,
+	)
+	preserveLastTransitionTime(&availableCondition, mcpServer.Status.Conditions)
+	verifiedCondition := newNotVerifiedCondition(mcpServer.Generation, mcpServer.Status.Conditions)
+
+	recordCondition(mcpServer.Name, mcpServer.Namespace,
+		availableCondition.Type, string(availableCondition.Status), availableCondition.Reason)
+
+	if !duplicateWorkloadUnavailable(mcpServer.Status.Conditions, availableCondition.Message) {
+		r.emitWorkloadUnavailable(mcpServer, availableCondition.Message)
+	}
+
+	conditions := r.appendPersistentConditions(mcpServer, []*v1ac.ConditionApplyConfiguration{
+		conditionToAC(acceptedCondition),
+		conditionToAC(availableCondition),
+		conditionToAC(verifiedCondition),
+	}, nil)
+
+	status := workloadStatusConfiguration(mcpServer, mcpServer.Status.Replicas, mcpServer.Status.ReadyReplicas).
+		WithConditions(conditions...)
+
+	if mcpServer.Status.GatewayBinding != nil {
+		status.WithGatewayBinding(
+			acv1.GatewayBindingStatus().
+				WithName(mcpServer.Status.GatewayBinding.Name).
+				WithProvider(mcpServer.Status.GatewayBinding.Provider),
+		)
+	}
+
+	if statusErr := r.applyStatus(ctx, mcpServer, status); statusErr != nil {
+		logger.Error(statusErr, "Failed to update MCPServer status")
+		return ctrl.Result{}, statusErr
+	}
+	if IsOwnershipConflict(err) {
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{}, err
+}
+
 func (r *MCPServerReconciler) reconcilePermanentValidationError(
 	ctx context.Context,
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 	validationErr *ValidationError,
 ) error {
 	logger := log.FromContext(ctx)
@@ -671,16 +588,12 @@ func (r *MCPServerReconciler) reconcilePermanentValidationError(
 		conditionToAC(verifiedCondition),
 	}, nil)
 
-	status := acv1beta1.MCPServerStatus().
-		WithObservedGeneration(mcpServer.Generation).
-		WithServiceName(mcpServer.Name).
-		WithReplicas(mcpServer.Status.Replicas).
-		WithReadyReplicas(mcpServer.Status.ReadyReplicas).
+	status := workloadStatusConfiguration(mcpServer, mcpServer.Status.Replicas, mcpServer.Status.ReadyReplicas).
 		WithConditions(conditions...)
 
 	if mcpServer.Status.GatewayBinding != nil {
 		status.WithGatewayBinding(
-			acv1beta1.GatewayBindingStatus().
+			acv1.GatewayBindingStatus().
 				WithName(mcpServer.Status.GatewayBinding.Name).
 				WithProvider(mcpServer.Status.GatewayBinding.Provider),
 		)
@@ -704,7 +617,7 @@ func (r *MCPServerReconciler) reconcilePermanentValidationError(
 	return nil
 }
 
-func (r *MCPServerReconciler) emitConfigurationInvalid(mcpServer *mcpv1beta1.MCPServer, validationErr *ValidationError) {
+func (r *MCPServerReconciler) emitConfigurationInvalid(mcpServer *mcpv1.MCPServer, validationErr *ValidationError) {
 	if r.Recorder == nil {
 		return
 	}
@@ -712,7 +625,7 @@ func (r *MCPServerReconciler) emitConfigurationInvalid(mcpServer *mcpv1beta1.MCP
 		"MCPServer %s: %s", mcpServer.Name, validationErr.Message)
 }
 
-func (r *MCPServerReconciler) emitConfigurationAccepted(mcpServer *mcpv1beta1.MCPServer) {
+func (r *MCPServerReconciler) emitConfigurationAccepted(mcpServer *mcpv1.MCPServer) {
 	if r.Recorder == nil {
 		return
 	}
@@ -720,7 +633,7 @@ func (r *MCPServerReconciler) emitConfigurationAccepted(mcpServer *mcpv1beta1.MC
 		"MCPServer %s configuration is valid; Accepted=True", mcpServer.Name)
 }
 
-func (r *MCPServerReconciler) emitServerReady(mcpServer *mcpv1beta1.MCPServer) {
+func (r *MCPServerReconciler) emitServerReady(mcpServer *mcpv1.MCPServer) {
 	if r.Recorder == nil {
 		return
 	}
@@ -730,7 +643,7 @@ func (r *MCPServerReconciler) emitServerReady(mcpServer *mcpv1beta1.MCPServer) {
 // emitInsecureTLSWarning records a Warning event when a user has opted into
 // disabling TLS certificate verification via spec.transport.tls.insecureSkipVerify.
 // This makes the intentionally insecure configuration visible in `kubectl describe`.
-func (r *MCPServerReconciler) emitInsecureTLSWarning(mcpServer *mcpv1beta1.MCPServer) {
+func (r *MCPServerReconciler) emitInsecureTLSWarning(mcpServer *mcpv1.MCPServer) {
 	if r.Recorder == nil {
 		return
 	}
@@ -745,7 +658,7 @@ func (r *MCPServerReconciler) emitInsecureTLSWarning(mcpServer *mcpv1beta1.MCPSe
 // confirmed because the unauthenticated operator cannot complete the handshake.
 // Surfacing this as a Warning makes the unverified-but-published state visible in
 // `kubectl describe`, not just the audit log.
-func (r *MCPServerReconciler) emitHandshakeAuthSkip(mcpServer *mcpv1beta1.MCPServer, mcpURL string) {
+func (r *MCPServerReconciler) emitHandshakeAuthSkip(mcpServer *mcpv1.MCPServer, mcpURL string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -754,14 +667,14 @@ func (r *MCPServerReconciler) emitHandshakeAuthSkip(mcpServer *mcpv1beta1.MCPSer
 		mcpServer.Name, mcpURL)
 }
 
-func (r *MCPServerReconciler) maybeEmitDeploymentUnavailableEvent(
-	mcpServer *mcpv1beta1.MCPServer,
+func (r *MCPServerReconciler) maybeEmitWorkloadUnavailableEvent(
+	mcpServer *mcpv1.MCPServer,
 	availableCondition metav1.Condition,
 ) {
 	if availableCondition.Status == metav1.ConditionFalse &&
-		availableCondition.Reason == ReasonDeploymentUnavailable &&
-		!duplicateDeploymentUnavailable(mcpServer.Status.Conditions, availableCondition.Message) {
-		r.emitDeploymentReconcileFailed(mcpServer, availableCondition.Message)
+		availableCondition.Reason == ReasonWorkloadUnavailable &&
+		!duplicateWorkloadUnavailable(mcpServer.Status.Conditions, availableCondition.Message) {
+		r.emitWorkloadUnavailable(mcpServer, availableCondition.Message)
 	}
 }
 
@@ -777,25 +690,25 @@ func (r *MCPServerReconciler) maybeEmitDeploymentUnavailableEvent(
 // auth-protected servers would never publish an address. Verification only runs
 // when the workload is Available, so Verified=True implies Available=True.
 func withAddressWhenVerified(
-	status *acv1beta1.MCPServerStatusApplyConfiguration,
+	status *acv1.MCPServerStatusApplyConfiguration,
 	verifiedCondition metav1.Condition,
 	mcpURL string,
-) *acv1beta1.MCPServerStatusApplyConfiguration {
+) *acv1.MCPServerStatusApplyConfiguration {
 	if verifiedCondition.Status == metav1.ConditionTrue {
-		return status.WithAddress(acv1beta1.MCPServerAddress().WithURL(mcpURL))
+		return status.WithAddress(acv1.MCPServerAddress().WithURL(mcpURL))
 	}
 	return status
 }
 
-func (r *MCPServerReconciler) emitDeploymentReconcileFailed(mcpServer *mcpv1beta1.MCPServer, message string) {
+func (r *MCPServerReconciler) emitWorkloadUnavailable(mcpServer *mcpv1.MCPServer, message string) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(mcpServer, nil, corev1.EventTypeWarning, ReasonDeploymentUnavailable, eventActionDeploymentReconcileFailed,
+	r.Recorder.Eventf(mcpServer, nil, corev1.EventTypeWarning, ReasonWorkloadUnavailable, eventActionDeploymentReconcileFailed,
 		"MCPServer %s: %s", mcpServer.Name, message)
 }
 
-func (r *MCPServerReconciler) emitServiceReconcileFailed(mcpServer *mcpv1beta1.MCPServer, message string) {
+func (r *MCPServerReconciler) emitServiceReconcileFailed(mcpServer *mcpv1.MCPServer, message string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -808,7 +721,7 @@ type resourceFailureParams struct {
 	reason      string
 	resource    string
 	isDuplicate func([]metav1.Condition, string) bool
-	emitEvent   func(*mcpv1beta1.MCPServer, string)
+	emitEvent   func(*mcpv1.MCPServer, string)
 	// networkPolicyPosture, when non-nil, is written as the NetworkPolicy posture
 	// condition instead of carrying the last observed value forward. Set it only on
 	// failure paths that run after the NetworkPolicy has already been reconciled
@@ -818,8 +731,8 @@ type resourceFailureParams struct {
 
 func (r *MCPServerReconciler) handleResourceFailure(
 	ctx context.Context,
-	mcpServer *mcpv1beta1.MCPServer,
-	existingDeployment *appsv1.Deployment,
+	mcpServer *mcpv1.MCPServer,
+	status *acv1.MCPServerStatusApplyConfiguration,
 	acceptedCondition metav1.Condition,
 	reconcileErr error,
 	params resourceFailureParams,
@@ -866,17 +779,11 @@ func (r *MCPServerReconciler) handleResourceFailure(
 		conditionToAC(verifiedCondition),
 	}, params.networkPolicyPosture)
 
-	status := acv1beta1.MCPServerStatus().
-		WithObservedGeneration(mcpServer.Generation).
-		WithDeploymentName(existingDeployment.Name).
-		WithServiceName(mcpServer.Name).
-		WithReplicas(ptr.Deref(existingDeployment.Spec.Replicas, 1)).
-		WithReadyReplicas(existingDeployment.Status.ReadyReplicas).
-		WithConditions(conditions...)
+	status.WithConditions(conditions...)
 
 	if mcpServer.Status.GatewayBinding != nil {
 		status.WithGatewayBinding(
-			acv1beta1.GatewayBindingStatus().
+			acv1.GatewayBindingStatus().
 				WithName(mcpServer.Status.GatewayBinding.Name).
 				WithProvider(mcpServer.Status.GatewayBinding.Provider),
 		)
@@ -892,7 +799,7 @@ func (r *MCPServerReconciler) handleResourceFailure(
 	return ctrl.Result{}, reconcileErr
 }
 
-func (r *MCPServerReconciler) emitNetworkPolicyReconcileFailed(mcpServer *mcpv1beta1.MCPServer, message string) {
+func (r *MCPServerReconciler) emitNetworkPolicyReconcileFailed(mcpServer *mcpv1.MCPServer, message string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -900,7 +807,7 @@ func (r *MCPServerReconciler) emitNetworkPolicyReconcileFailed(mcpServer *mcpv1b
 		"MCPServer %s: %s", mcpServer.Name, message)
 }
 
-func (r *MCPServerReconciler) emitGatewayBindingReconcileFailed(mcpServer *mcpv1beta1.MCPServer, message string) {
+func (r *MCPServerReconciler) emitGatewayBindingReconcileFailed(mcpServer *mcpv1.MCPServer, message string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -908,7 +815,7 @@ func (r *MCPServerReconciler) emitGatewayBindingReconcileFailed(mcpServer *mcpv1
 		"MCPServer %s: %s", mcpServer.Name, message)
 }
 
-func (r *MCPServerReconciler) emitMCPHandshakeFailed(mcpServer *mcpv1beta1.MCPServer, message string) {
+func (r *MCPServerReconciler) emitMCPHandshakeFailed(mcpServer *mcpv1.MCPServer, message string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -916,7 +823,7 @@ func (r *MCPServerReconciler) emitMCPHandshakeFailed(mcpServer *mcpv1beta1.MCPSe
 		"MCP handshake failed for MCPServer %s: %s", mcpServer.Name, message)
 }
 
-func (r *MCPServerReconciler) emitMCPHandshakeRetriesExhausted(mcpServer *mcpv1beta1.MCPServer, retryCount int32) {
+func (r *MCPServerReconciler) emitMCPHandshakeRetriesExhausted(mcpServer *mcpv1.MCPServer, retryCount int32) {
 	if r.Recorder == nil {
 		return
 	}
@@ -925,7 +832,7 @@ func (r *MCPServerReconciler) emitMCPHandshakeRetriesExhausted(mcpServer *mcpv1b
 		mcpServer.Name, retryCount)
 }
 
-func capabilityChangeMessage(mcpServer *mcpv1beta1.MCPServer, serverInfo *mcpv1beta1.MCPServerInfo) string {
+func capabilityChangeMessage(mcpServer *mcpv1.MCPServer, serverInfo *mcpv1.MCPServerInfo) string {
 	if serverInfo == nil || mcpServer.Status.ServerInfo == nil {
 		return ""
 	}
@@ -935,7 +842,7 @@ func capabilityChangeMessage(mcpServer *mcpv1beta1.MCPServer, serverInfo *mcpv1b
 	return capabilityDiffMessage(mcpServer.Status.ServerInfo.Capabilities, serverInfo.Capabilities)
 }
 
-func (r *MCPServerReconciler) emitCapabilityChangeDetected(mcpServer *mcpv1beta1.MCPServer, diff string) {
+func (r *MCPServerReconciler) emitCapabilityChangeDetected(mcpServer *mcpv1.MCPServer, diff string) {
 	if r.Recorder == nil {
 		return
 	}
@@ -945,11 +852,11 @@ func (r *MCPServerReconciler) emitCapabilityChangeDetected(mcpServer *mcpv1beta1
 
 func (r *MCPServerReconciler) applyStatus(
 	ctx context.Context,
-	mcpServer *mcpv1beta1.MCPServer,
-	status *acv1beta1.MCPServerStatusApplyConfiguration,
+	mcpServer *mcpv1.MCPServer,
+	status *acv1.MCPServerStatusApplyConfiguration,
 ) error {
 	return r.Status().Apply(ctx,
-		acv1beta1.MCPServer(mcpServer.Name, mcpServer.Namespace).WithStatus(status),
+		acv1.MCPServer(mcpServer.Name, mcpServer.Namespace).WithStatus(status),
 		client.FieldOwner(fieldManager),
 		client.ForceOwnership,
 	)
@@ -971,7 +878,7 @@ func (r *MCPServerReconciler) applyStatus(
 // freshly computed posture in freshPosture so the reported value matches the
 // applied policy instead of lagging until the next successful reconcile.
 func (r *MCPServerReconciler) appendPersistentConditions(
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 	conditions []*v1ac.ConditionApplyConfiguration,
 	freshPosture *metav1.Condition,
 ) []*v1ac.ConditionApplyConfiguration {
@@ -996,7 +903,7 @@ func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Register ConfigMap index for efficient lookups
 	if err := mgr.GetFieldIndexer().IndexField(
 		ctx,
-		&mcpv1beta1.MCPServer{},
+		&mcpv1.MCPServer{},
 		configMapIndexKey,
 		extractConfigMapNames,
 	); err != nil {
@@ -1006,15 +913,35 @@ func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Register Secret index for efficient lookups
 	if err := mgr.GetFieldIndexer().IndexField(
 		ctx,
-		&mcpv1beta1.MCPServer{},
+		&mcpv1.MCPServer{},
 		secretIndexKey,
 		extractSecretNames,
 	); err != nil {
 		return fmt.Errorf("failed to setup Secret index: %w", err)
 	}
 
+	// Register workloadRef index for BYO workload lookups
+	if err := mgr.GetFieldIndexer().IndexField(
+		ctx,
+		&mcpv1.MCPServer{},
+		workloadRefIndexKey,
+		extractWorkloadRefNames,
+	); err != nil {
+		return fmt.Errorf("failed to setup workloadRef index: %w", err)
+	}
+
+	// Register serviceRef index for BYO Service lookups
+	if err := mgr.GetFieldIndexer().IndexField(
+		ctx,
+		&mcpv1.MCPServer{},
+		serviceRefIndexKey,
+		extractServiceRefNames,
+	); err != nil {
+		return fmt.Errorf("failed to setup serviceRef index: %w", err)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&mcpv1beta1.MCPServer{}, builder.WithPredicates(predicate.Or(
+		For(&mcpv1.MCPServer{}, builder.WithPredicates(predicate.Or(
 			predicate.GenerationChangedPredicate{},
 			predicate.AnnotationChangedPredicate{},
 			predicate.LabelChangedPredicate{},
@@ -1036,6 +963,26 @@ func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesMetadata(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForSecret),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
+		).
+		WatchesMetadata(
+			&appsv1.Deployment{},
+			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForWorkload),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
+		).
+		WatchesMetadata(
+			&appsv1.DaemonSet{},
+			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForWorkload),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
+		).
+		WatchesMetadata(
+			&appsv1.StatefulSet{},
+			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForWorkload),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
+		).
+		WatchesMetadata(
+			&corev1.Service{},
+			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForBYOService),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
 		).
 		Named("mcpserver").
