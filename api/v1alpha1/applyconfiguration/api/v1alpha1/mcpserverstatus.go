@@ -69,6 +69,7 @@ type MCPServerStatusApplyConfiguration struct {
 	//
 	// Note: Specific failure details (ImagePullBackOff, OOMKilled, CrashLoop, etc.)
 	// are included in the condition message, not the reason.
+	//
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
 
