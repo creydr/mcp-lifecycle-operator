@@ -6,7 +6,7 @@ The MCP Lifecycle Operator supports exposing MCP servers through external gatewa
 
 The gateway integration uses a provider-based design built around the `MCPGatewayBinding` CRD:
 
-1. You configure `spec.gateway` on an MCPServer with a provider name and optional configuration
+1. You configure `spec.gateway` on an MCPServer with a provider name and any configuration the provider requires
 2. The operator creates an `MCPGatewayBinding` resource
 3. An integration controller watches bindings for its provider and creates the appropriate gateway resources
 4. The binding status is reflected back into the MCPServer status
@@ -46,10 +46,10 @@ spec:
     configRef: mcp-gateway-config
 ```
 
-| Field              | Required | Description                                                      |
-|--------------------|----------|------------------------------------------------------------------|
-| `gateway.provider` | Yes      | Provider name that identifies the integration controller          |
-| `gateway.configRef` | No       | Name of a ConfigMap with provider-specific configuration          |
+| Field | Required | Description |
+| --- | --- | --- |
+| `gateway.provider` | Yes | Provider name that identifies the integration controller. |
+| `gateway.configRef` | Yes for `httproute` and `kuadrant`. Other providers define their own requirements. | Name of the provider configuration ConfigMap in the MCPServer's namespace. |
 
 Gateway integration also works with [existing workloads and Services](byo.md). When `serviceRef` is set, both built-in providers route to that Service using the same resolved Service port as endpoint verification. Keep `config.port` as the container port for managed workloads, even if the referenced Service exposes a different port. The published address can be a gateway URL while verification still targets the internal Service URL.
 
@@ -125,6 +125,9 @@ The operator includes a reference integration controller for the `httproute` pro
 
 !!! note
     The operator checks for the HTTPRoute CRD at startup. If Gateway API CRDs are not installed, the `httproute` controller is skipped. Install them and restart the operator to enable it.
+
+!!! warning "Restricted NetworkPolicy posture"
+    Under the operator's restricted NetworkPolicy posture, the `httproute` provider only admits the Gateway namespace to the MCP server, so the gateway's data-plane pods have to run there. This is the default for Istio, but Envoy Gateway runs them in its controller namespace by default: enable its [Gateway Namespace Mode](https://gateway.envoyproxy.io/docs/tasks/operations/gateway-namespace-mode/) (use v1.9.5 on the 1.9 line or v1.10.1+ on the 1.10 line, which fix [GHSA-f4q8-qv6f-hp9j](https://github.com/envoyproxy/gateway/security/advisories/GHSA-f4q8-qv6f-hp9j) in that mode) or set `spec.network.ingressFrom` on the MCPServer. See [Production readiness](../operating/production.md#network-isolation).
 
 ### ConfigMap Format
 
