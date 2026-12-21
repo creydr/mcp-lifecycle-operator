@@ -4,7 +4,7 @@
 # Called by the Konflux IntegrationTestScenario pipeline after provisioning
 # an ephemeral HyperShift cluster. The script is extended incrementally:
 #
-#   RHAI-154917  Validate cluster access (this iteration)
+#   RHAI-154917  Validate cluster access
 #   RHAI-154919  Deploy the operator (cert-manager, CRDs, make deploy)
 #   RHAI-154920  Run e2e tests
 #   RHAI-154921  Deploy via RHOAI / module operator
@@ -67,3 +67,45 @@ oc get clusterversion | tee -a "${ARTIFACT_DIR}/cluster-access.log"
 echo ""
 
 echo ">>> Cluster access verified successfully."
+echo ""
+
+# ---------------------------------------------------------------------------
+# Deploy cert-manager
+# ---------------------------------------------------------------------------
+echo ">>> Installing cert-manager..."
+make -f Makefile-ocp.mk deploy-certmanager 2>&1 | tee "${ARTIFACT_DIR}/cert-manager-install.log"
+echo ">>> cert-manager installed successfully."
+echo ""
+
+# ---------------------------------------------------------------------------
+# Deploy operator
+# ---------------------------------------------------------------------------
+echo ">>> Installing CRDs..."
+make -f Makefile-ocp.mk install IMG="${MCPLO_IMAGE}" 2>&1 | tee "${ARTIFACT_DIR}/operator-install.log"
+echo ">>> CRDs installed."
+echo ""
+
+echo ">>> Creating operator namespace..."
+kubectl create namespace mcp-lifecycle-operator-system --dry-run=client -o yaml | kubectl apply -f -
+
+echo ">>> Deploying operator with image ${MCPLO_IMAGE}..."
+make -f Makefile-ocp.mk deploy IMG="${MCPLO_IMAGE}" 2>&1 | tee "${ARTIFACT_DIR}/operator-deploy.log"
+echo ""
+
+echo ">>> Waiting for operator rollout..."
+kubectl rollout status deployment/mcp-lifecycle-operator-controller-manager \
+  -n mcp-lifecycle-operator-system --timeout=120s 2>&1 | tee -a "${ARTIFACT_DIR}/operator-deploy.log"
+echo ">>> Operator deployed successfully."
+echo ""
+
+# ---------------------------------------------------------------------------
+# Run e2e tests (by profile, matching the Jenkins quality gates)
+# ---------------------------------------------------------------------------
+for profile in sanity tier1 tier2 tier3; do
+  echo ">>> Running e2e profile: ${profile}..."
+  go test -tags=e2e ./test/e2e/ -count=1 -timeout 1h -profile="${profile}" \
+    2>&1 | tee "${ARTIFACT_DIR}/e2e-${profile}.log"
+  echo ">>> Profile ${profile} passed."
+  echo ""
+done
+echo ">>> All e2e profiles passed."
